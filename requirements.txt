@@ -1,0 +1,4 @@
+mediapipe==1.0.0
+opencv-contrib-python==4.11.0.86
+pillow==12.3.0
+tinysoundfont==0.3.7

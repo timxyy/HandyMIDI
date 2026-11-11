@@ -1,0 +1,15 @@
+# Testing / benchmarking scripts (only main.py and music_controls.py are tracked)
+test.py
+latency_*.py
+
+# SoundFont is ~148 MB, over GitHub's 100 MB file limit. Download separately.
+FluidR3_GM.sf2
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS
+.DS_Store
