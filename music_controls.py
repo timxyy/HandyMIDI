@@ -2,6 +2,8 @@ import tkinter as tk
 from tkinter import ttk
 import tinysoundfont as tsf
 
+from hand_signs import CHORD_INTERVALS, DEFAULT_SIGNS, SignAction
+
 # Semitone offsets for the 8 screen chunks
 SCALES = {
     "Major": (0, 2, 4, 5, 7, 9, 11, 12),
@@ -20,6 +22,8 @@ MODES = ("Notes", "Chords")
 # Scales whose chords come from a parent scale. Pentatonic scales skip notes, so
 # stacking their own notes wouldn't give triads; use the parent scale's triad on each note.
 PARENT_SCALES = {"Major Pentatonic": "Major"}
+# What picks the note: the screen chunk the hand is in, or the hand sign it makes
+INPUTS = ("Position", "Hand Sign")
 CHORD_QUALITIES = {(4, 7): "", (3, 7): "m", (3, 6): "dim", (4, 8): "aug"}
 
 # Map between instrument names and tinysoundfont instrument codes
@@ -46,11 +50,13 @@ DEFAULT_INSTRUMENT = "Strings"
 
 class ScalePicker:
     def __init__(self, parent: tk.Misc, synth: tsf.Synth | None = None, sfid: int | None = None,
-                 channels=(0,)):
+                 channels=(0,), signs: dict[int, SignAction] | None = None):
         self.parent = parent
         self.synth = synth
         self.sfid = sfid
         self.channels = tuple(channels)  # MIDI channels that play the selected instrument
+        # Finger bitmask -> SignAction. Replace (or edit at runtime) to customize signs.
+        self.signs = dict(DEFAULT_SIGNS if signs is None else signs)
         self.frame = frame = ttk.Frame(parent, padding=16)
         frame.columnconfigure(1, weight=1)
 
@@ -79,14 +85,24 @@ class ScalePicker:
         mode_box = ttk.Combobox(frame, textvariable=self.mode_var, values=MODES, state="readonly")
         mode_box.grid(row=3, column=1, sticky="ew", pady=4)
 
+        # Input selector: screen position or hand sign picks the scale degree
+        ttk.Label(frame, text="Input:").grid(row=4, column=0, sticky="w", pady=4)
+        self.input_var = tk.StringVar(value=INPUTS[0])
+        input_box = ttk.Combobox(frame, textvariable=self.input_var, values=INPUTS, state="readonly")
+        input_box.grid(row=4, column=1, sticky="ew", pady=4)
+
         # Shows the notes or chords the 8 chunks will play
         self.notes_label = ttk.Label(frame, text="", foreground="gray")
-        self.notes_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 4))
+        self.notes_label.grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 4))
+        # In Hand Sign input, lists which finger mask plays which degree
+        self.signs_label = ttk.Label(frame, text="", foreground="gray", wraplength=300)
+        self.signs_label.grid(row=6, column=0, columnspan=2, sticky="w")
 
         # Define behaviour when field changes
         self.key_var.trace_add("write", lambda *_: self.on_change())
         self.scale_var.trace_add("write", lambda *_: self.on_change())
         self.mode_var.trace_add("write", lambda *_: self.on_change())
+        self.input_var.trace_add("write", lambda *_: self.on_change())
         self.on_change()
 
     def notes(self) -> list[tuple[int, ...]]:
@@ -107,6 +123,18 @@ class ScalePicker:
             chords.append(tuple(root + degree(d + k) for k in (0, 2, 4)))  # Root, 3rd, 5th
         return chords
 
+    def sign_notes(self, mask: int) -> tuple[int, ...] | None:
+        """Notes for a raised-finger bitmask, () for silence, or None if the sign isn't mapped."""
+        action = self.signs.get(mask)
+        if action is None:
+            return None
+        if action.degree is None:
+            return ()
+        played = self.notes()[action.degree - 1]  # Degrees 1-8 line up with chunks 0-7
+        if action.quality is not None and self.current_mode == "Chords":
+            return tuple(played[0] + step for step in CHORD_INTERVALS[action.quality])
+        return played
+
     def note_name(self, note: int) -> str:
         # Sharp keys spell notes with sharps, the rest with flats
         names = SHARP_NOTES if self.current_key in {2, 4, 9, 11} else KEYS
@@ -116,8 +144,11 @@ class ScalePicker:
         root = self.note_name(chord[0])
         if len(chord) == 1:
             return root
-        intervals = (chord[1] - chord[0], chord[2] - chord[0])
-        return root + CHORD_QUALITIES.get(intervals, "?")
+        intervals = tuple(n - chord[0] for n in chord)
+        if intervals[1:3] in CHORD_QUALITIES and len(chord) == 3:
+            return root + CHORD_QUALITIES[intervals[1:3]]
+        quality = next((q for q, iv in CHORD_INTERVALS.items() if iv == intervals), "?")
+        return root + ("" if quality == "maj" else quality)
 
     def set_instrument(self):
         if self.synth is not None and self.sfid is not None:
@@ -131,5 +162,15 @@ class ScalePicker:
         self.current_scale = self.scale_var.get()
         self.current_instrument = self.instrument_var.get()
         self.current_mode = self.mode_var.get()
+        self.current_input = self.input_var.get()
         label = "Chords" if self.current_mode == "Chords" else "Notes"
         self.notes_label.config(text=f"{label}: {' '.join(self.chord_name(c) for c in self.notes())}")
+        if self.current_input == "Hand Sign":
+            parts = []
+            for mask, action in self.signs.items():
+                if action.degree is not None:
+                    played = self.sign_notes(mask)
+                    parts.append(f"{mask}→{action.degree} ({self.chord_name(played)})")
+            self.signs_label.config(text="Signs (fingers → degree): " + ", ".join(parts))
+        else:
+            self.signs_label.config(text="")

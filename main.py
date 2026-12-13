@@ -27,7 +27,14 @@ VOLUME_DB_RANGE = 40
 # tinysoundfont's own CC7 response, measured: output level in dB is about
 # 60 * log10(cc / 127), so halving CC7 drops the sound by about 18 dB.
 SYNTH_CC_DB_SLOPE = 60
-RAISED_THRESHOLD = 0.5  # finger_raised() above this counts as a raised finger
+# Volume in Hand Sign input. Openness can't set it there because making a sign
+# changes how open the hand is. Fixed at full volume until it gets its own control.
+SIGN_VOLUME = 127
+# finger_raised() above this counts as a raised finger, per finger (thumb ... pinky).
+# The thumb is stricter: its base joint barely moves, so even a tucked thumb
+# reads fairly straight. 0.75 means its joints may bend at most about 22 degrees
+# in total (25% of FULL_CURL_DEG[0]) before it stops counting as raised.
+RAISED_THRESHOLD = (0.65, 0.5, 0.5, 0.5, 0.5)
 SMOOTHING = 0.7  # 0 = no smoothing, closer to 1 = steadier but slower volume changes
 POLL_MS = 5  # How often Tk checks for a new camera frame
 CAPTURE_SIZE = (1280, 720)
@@ -109,7 +116,7 @@ class HandyMIDI:
         self.picker = ScalePicker(root, self.synth, self.sfid, channels=HAND_CHANNELS.values())
         self.picker.frame.grid(row=0, column=1, sticky="n")
         ttk.Label(self.picker.frame, text="Press q to quit", foreground="gray").grid(
-            row=6, column=0, columnspan=2, sticky="w", pady=(16, 0))
+            row=7, column=0, columnspan=2, sticky="w", pady=(16, 0))
 
         # MIDI notes (a tuple: one note, or a chord) sounding in each chunk, or None. Storing the notes
         # (not just True/False) means we can release the right note even if the
@@ -154,6 +161,7 @@ class HandyMIDI:
         timestamp_ms = int((time.monotonic() - self.start_time) * 1000)
         results = self.landmarker.detect_for_video(mp_image, timestamp_ms)
 
+        sign_input = self.picker.current_input == "Hand Sign"
         seen = set()  # Channels claimed by a hand this frame
         labels = []  # (text, (x, y)) readouts, drawn after blending so they stay sharp
         # The three result lists line up: entry n of each describes the same hand.
@@ -179,12 +187,16 @@ class HandyMIDI:
                 ch = free[0]
             seen.add(ch)
 
-            # Volume from how open the hand is, smoothed so landmark jitter doesn't wobble it
+            # Openness is smoothed so landmark jitter doesn't wobble it. It only sets
+            # the volume in Position input; Hand Sign input has its own volume.
             openness = hand_openness(world_landmarks)
             prev = self.smoothed[ch]
             smooth = openness if prev is None else SMOOTHING * prev + (1 - SMOOTHING) * openness
             self.smoothed[ch] = smooth
-            self.set_volume(ch, openness_to_volume(smooth))
+            if sign_input:
+                self.set_volume(ch, self.sign_volume(ch))
+            else:
+                self.set_volume(ch, openness_to_volume(smooth))
             raised_fingers[ch] = fingers_bitmask(world_landmarks)
 
             # Chunk coordinates (landmark 9 = middle finger base, which stays put
@@ -206,9 +218,22 @@ class HandyMIDI:
                 raised_fingers[ch] = 0
 
         notes = self.picker.notes()  # Read live from the GUI every frame
+        # What each channel should be playing in each chunk slot this frame.
+        # Position input: the note of the chunk the hand is in.
+        # Hand Sign input: the sign's notes, kept in slot 0 (position doesn't matter).
+        targets = {ch: [notes[i] if chunks[i] else None for i in range(8)]
+                   for ch, chunks in boxes.items()}
+        if sign_input:
+            for ch in targets:
+                sign = self.picker.sign_notes(raised_fingers[ch])
+                if sign is None:
+                    # Unmapped sign, usually a moment between two signs: keep playing
+                    sign = self.held[ch][0]
+                targets[ch] = [sign or None] + [None] * 7
+
         overlay = frame.copy()
         for i in range(8):
-            if any(chunks[i] for chunks in boxes.values()):
+            if not sign_input and any(chunks[i] for chunks in boxes.values()):
                 # Draw a translucent rectangle over the chunk a hand is in
                 x_chunk = w // 4 * (i % 4)
                 y_chunk = h // 2 * (i // 4)
@@ -217,9 +242,9 @@ class HandyMIDI:
 
             # Each channel tracks its own notes. Only send MIDI when a chunk's note
             # changes, so notes don't retrigger every frame.
-            for ch, chunks in boxes.items():
+            for ch in targets:
                 held = self.held[ch]
-                target = notes[i] if chunks[i] else None
+                target = targets[ch][i]
                 if held[i] != target:
                     for note in held[i] or ():
                         self.synth.noteoff(ch, note)
@@ -229,12 +254,30 @@ class HandyMIDI:
 
         # Blend overlay and show it in the Tk window (Tk wants RGB, OpenCV gives BGR)
         blended = cv2.addWeighted(overlay, 0.5, frame, 0.5, 0)
-        for text, pos in labels:
-            cv2.putText(blended, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
-            cv2.putText(blended, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+        self.draw_labels(blended, labels)
         photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(blended, cv2.COLOR_BGR2RGB)))
         self.video_label.configure(image=photo)
         self.video_label.image = photo  # Keep a reference or Tk shows a blank image
+
+    @staticmethod
+    def draw_labels(img, labels):
+        """Draw white text on a translucent dark box so it reads on any background."""
+        font, scale, thickness, pad = cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2, 6
+        h, w = img.shape[:2]
+        for text, (x, y) in labels:
+            (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+            # Keep the whole box inside the frame
+            x = min(max(x, pad), w - tw - pad)
+            y = min(max(y, th + pad), h - baseline - pad)
+            x0, y0 = x - pad, y - th - pad
+            x1, y1 = x + tw + pad, y + baseline + pad
+            roi = img[max(y0, 0):y1, max(x0, 0):x1]
+            roi[:] = (roi * 0.35).astype(roi.dtype)  # Darken behind the text
+            cv2.putText(img, text, (x, y), font, scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+    def sign_volume(self, ch: int) -> int:
+        """Volume (0-127) for a channel in Hand Sign input. Fixed for now."""
+        return SIGN_VOLUME
 
     def set_volume(self, ch: int, vol: int):
         """Set a channel's volume (0-127) with MIDI CC7, only when it changes."""
@@ -329,7 +372,7 @@ def fingers_bitmask(world) -> int:
     """Bitmask of raised fingers: bit n is 1 if finger n is raised (0 thumb ... 4 pinky)."""
     mask = 0
     for finger in range(len(FINGER_CHAINS)):
-        if finger_raised(world, finger) > RAISED_THRESHOLD:
+        if finger_raised(world, finger) > RAISED_THRESHOLD[finger]:
             mask |= 1 << finger
     return mask
 
