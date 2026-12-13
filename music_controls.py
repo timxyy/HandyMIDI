@@ -14,6 +14,14 @@ KEYS = ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
 SHARP_NOTES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 BASE_NOTE = 60  # Middle C
 
+# "Notes" plays one scale note per chunk. "Chords" plays the triad built on that
+# scale degree by stacking every other note of the scale (diatonic chords).
+MODES = ("Notes", "Chords")
+# Scales whose chords come from a parent scale. Pentatonic scales skip notes, so
+# stacking their own notes wouldn't give triads; use the parent scale's triad on each note.
+PARENT_SCALES = {"Major Pentatonic": "Major"}
+CHORD_QUALITIES = {(4, 7): "", (3, 7): "m", (3, 6): "dim", (4, 8): "aug"}
+
 # Map between instrument names and tinysoundfont instrument codes
 INSTRUMENTS = {
     "Grand Piano": 0,
@@ -37,10 +45,12 @@ DEFAULT_INSTRUMENT = "Strings"
 
 
 class ScalePicker:
-    def __init__(self, parent: tk.Misc, synth: tsf.Synth | None = None, sfid: int | None = None):
+    def __init__(self, parent: tk.Misc, synth: tsf.Synth | None = None, sfid: int | None = None,
+                 channels=(0,)):
         self.parent = parent
         self.synth = synth
         self.sfid = sfid
+        self.channels = tuple(channels)  # MIDI channels that play the selected instrument
         self.frame = frame = ttk.Frame(parent, padding=16)
         frame.columnconfigure(1, weight=1)
 
@@ -63,29 +73,63 @@ class ScalePicker:
         instrument_box.grid(row=2, column=1, sticky="ew", pady=4)
         instrument_box.bind("<<ComboboxSelected>>", lambda _e: self.set_instrument())
 
-        # Shows the MIDI notes the 8 chunks will play
+        # Mode selector: single notes or diatonic chords
+        ttk.Label(frame, text="Mode:").grid(row=3, column=0, sticky="w", pady=4)
+        self.mode_var = tk.StringVar(value=MODES[0])
+        mode_box = ttk.Combobox(frame, textvariable=self.mode_var, values=MODES, state="readonly")
+        mode_box.grid(row=3, column=1, sticky="ew", pady=4)
+
+        # Shows the notes or chords the 8 chunks will play
         self.notes_label = ttk.Label(frame, text="", foreground="gray")
-        self.notes_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 4))
+        self.notes_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 4))
 
         # Define behaviour when field changes
         self.key_var.trace_add("write", lambda *_: self.on_change())
         self.scale_var.trace_add("write", lambda *_: self.on_change())
+        self.mode_var.trace_add("write", lambda *_: self.on_change())
         self.on_change()
 
-    def notes(self) -> list[int]:
-        # MIDI notes for chunks 0-7 in the current key/scale.
-        return [BASE_NOTE + self.current_key + step for step in SCALES[self.current_scale]]
+    def notes(self) -> list[tuple[int, ...]]:
+        """MIDI notes for chunks 0-7: one note each, or a diatonic triad each in chord mode."""
+        root = BASE_NOTE + self.current_key
+        steps = SCALES[self.current_scale]
+        if self.current_mode != "Chords":
+            return [(root + step,) for step in steps]
+        # One octave of the scale the chords are built from, e.g. (0, 2, 4, 5, 7, 9, 11)
+        parent = [s for s in SCALES[PARENT_SCALES.get(self.current_scale, self.current_scale)] if s < 12]
+
+        def degree(d: int) -> int:  # Semitones for parent degree d, wrapping up octaves
+            return parent[d % len(parent)] + 12 * (d // len(parent))
+
+        chords = []
+        for step in steps:
+            d = parent.index(step % 12) + len(parent) * (step // 12)
+            chords.append(tuple(root + degree(d + k) for k in (0, 2, 4)))  # Root, 3rd, 5th
+        return chords
+
+    def note_name(self, note: int) -> str:
+        # Sharp keys spell notes with sharps, the rest with flats
+        names = SHARP_NOTES if self.current_key in {2, 4, 9, 11} else KEYS
+        return names[note % 12]
+
+    def chord_name(self, chord: tuple[int, ...]) -> str:
+        root = self.note_name(chord[0])
+        if len(chord) == 1:
+            return root
+        intervals = (chord[1] - chord[0], chord[2] - chord[0])
+        return root + CHORD_QUALITIES.get(intervals, "?")
 
     def set_instrument(self):
         if self.synth is not None and self.sfid is not None:
-            self.synth.program_select(0, self.sfid, 0, INSTRUMENTS[self.current_instrument])
+            # Read the combobox directly: current_instrument only refreshes on key/scale changes
+            preset = INSTRUMENTS[self.instrument_var.get()]
+            for channel in self.channels:
+                self.synth.program_select(channel, self.sfid, 0, preset)
 
     def on_change(self):
         self.current_key = KEYS.index(self.key_var.get())
         self.current_scale = self.scale_var.get()
         self.current_instrument = self.instrument_var.get()
-        if self.current_key in {2, 4, 9, 11}:
-            self.notes_label.config(text=f"Notes: {[SHARP_NOTES[(note - 60) % 12] for note in self.notes()]}")
-        else:
-            self.notes_label.config(text=f"Notes: {[KEYS[(note - 60) % 12] for note in self.notes()]}")
-
+        self.current_mode = self.mode_var.get()
+        label = "Chords" if self.current_mode == "Chords" else "Notes"
+        self.notes_label.config(text=f"{label}: {' '.join(self.chord_name(c) for c in self.notes())}")

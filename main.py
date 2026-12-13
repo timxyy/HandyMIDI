@@ -11,9 +11,17 @@ from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 from PIL import Image, ImageTk
 
-from music_controls import ScalePicker
+from music_controls import DEFAULT_INSTRUMENT, INSTRUMENTS, ScalePicker
 
-CHANNEL = 0
+# Each hand plays on its own MIDI channel so its volume can be set separately
+HAND_CHANNELS = {"Left": 0, "Right": 1}
+CHANNEL_NAMES = {ch: name for name, ch in HAND_CHANNELS.items()}
+VOLUME_CC = 7  # MIDI controller 7 = channel volume (0-127)
+# Hand openness ratio (see hand_openness) that maps to volume 0 and 127.
+# Fist is about 0.8, flat open hand about 1.7. Tune with the on-screen readout.
+OPEN_MIN = 0.9
+OPEN_MAX = 1.7
+SMOOTHING = 0.7  # 0 = no smoothing, closer to 1 = steadier but slower volume changes
 POLL_MS = 5  # How often Tk checks for a new camera frame
 CAPTURE_SIZE = (1280, 720)
 MAX_DISPLAY_WIDTH = 960 # For resizing
@@ -79,21 +87,27 @@ class HandyMIDI:
         # Initialize tinysoundfont
         self.synth = tsf.Synth()
         self.sfid = self.synth.sfload("FluidR3_GM.sf2")
-        self.synth.program_select(CHANNEL, self.sfid, 0, 48)
+        for channel in HAND_CHANNELS.values():
+            self.synth.program_select(channel, self.sfid, 0, INSTRUMENTS[DEFAULT_INSTRUMENT])
         self.synth.start()
 
         # Layout: camera feed on the left, controls on the right
         self.video_label = ttk.Label(root)
         self.video_label.grid(row=0, column=0)
-        self.picker = ScalePicker(root, self.synth, self.sfid)
+        self.picker = ScalePicker(root, self.synth, self.sfid, channels=HAND_CHANNELS.values())
         self.picker.frame.grid(row=0, column=1, sticky="n")
         ttk.Label(self.picker.frame, text="Press q to quit", foreground="gray").grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=(16, 0))
+            row=6, column=0, columnspan=2, sticky="w", pady=(16, 0))
 
-        # MIDI note currently sounding in each chunk, or None. Storing the note
+        # MIDI notes (a tuple: one note, or a chord) sounding in each chunk, or None. Storing the notes
         # (not just True/False) means we can release the right note even if the
         # key or scale changes while a finger is held in a chunk.
-        self.held: list[int | None] = [None] * 8
+        # One list per channel, so each hand releases its own notes.
+        self.held: dict[int, list[tuple[int, ...] | None]] = {ch: [None] * 8 for ch in HAND_CHANNELS.values()}
+        # Smoothed openness per channel (None = hand not currently seen), and the
+        # last volume sent, so CC7 is only sent when the value actually changes.
+        self.smoothed: dict[int, float | None] = {ch: None for ch in HAND_CHANNELS.values()}
+        self.volume: dict[int, int | None] = {ch: None for ch in HAND_CHANNELS.values()}
         self.start_time = time.monotonic()
         self.running = True
         self.root.after(0, self.update)
@@ -109,7 +123,7 @@ class HandyMIDI:
         self.root.after(POLL_MS, self.update)
 
     def process(self, frame):
-        boxes = [False] * 8  # Which chunks an index finger is in
+        boxes = {ch: [False] * 8 for ch in HAND_CHANNELS.values()}  # Which chunks each hand is in
 
         # Resize to display size first so every later step works on fewer pixels.
         # Landmarks are normalized (0-1), so detection on the smaller frame still works.
@@ -128,7 +142,13 @@ class HandyMIDI:
         timestamp_ms = int((time.monotonic() - self.start_time) * 1000)
         results = self.landmarker.detect_for_video(mp_image, timestamp_ms)
 
-        for hand_landmarks in results.hand_landmarks:
+        seen = set()  # Channels claimed by a hand this frame
+        labels = []  # (text, (x, y)) readouts, drawn after blending so they stay sharp
+        # The three result lists line up: entry n of each describes the same hand.
+        # hand_landmarks: normalized screen coords (for chunks and drawing).
+        # hand_world_landmarks: 3D meters centered on the hand (for openness).
+        for hand_landmarks, world_landmarks, handedness in zip(
+                results.hand_landmarks, results.hand_world_landmarks, results.handedness):
             vision.drawing_utils.draw_landmarks(
                 frame,
                 hand_landmarks,
@@ -137,44 +157,84 @@ class HandyMIDI:
                 vision.drawing_styles.get_default_hand_connections_style(),
             )
 
-            # Chunk coordinates (landmark 8 = index finger tip)
-            x, y = hand_landmarks[8].x, hand_landmarks[8].y
+            # Pick this hand's channel from its Left/Right label. MediaPipe sometimes
+            # labels both hands the same; if so, give the second hand a free channel.
+            ch = HAND_CHANNELS.get(handedness[0].category_name, 0)
+            if ch in seen:
+                free = [c for c in HAND_CHANNELS.values() if c not in seen]
+                if not free:
+                    continue
+                ch = free[0]
+            seen.add(ch)
+
+            # Volume from how open the hand is, smoothed so landmark jitter doesn't wobble it
+            openness = hand_openness(world_landmarks)
+            prev = self.smoothed[ch]
+            smooth = openness if prev is None else SMOOTHING * prev + (1 - SMOOTHING) * openness
+            self.smoothed[ch] = smooth
+            self.set_volume(ch, openness_to_volume(smooth))
+
+            # Chunk coordinates (landmark 9 = middle finger base, which stays put
+            # when you close your hand, so changing volume doesn't change the note)
+            x, y = hand_landmarks[9].x, hand_landmarks[9].y
             i = int(4 * x) + int(2 * y) * 4
             if 0 <= i < 8:
-                boxes[i] = True
+                boxes[ch][i] = True
+
+            wrist = hand_landmarks[0]
+            pos = (int(min(max(wrist.x, 0), 1) * w) - 60, min(int(wrist.y * h) + 30, h - 10))
+            labels.append((f"{CHANNEL_NAMES[ch][0]} open {smooth:.2f} vol {self.volume[ch]}", pos))
+
+        # A hand that left the frame starts fresh next time instead of from a stale value
+        for ch in HAND_CHANNELS.values():
+            if ch not in seen:
+                self.smoothed[ch] = None
 
         notes = self.picker.notes()  # Read live from the GUI every frame
         overlay = frame.copy()
         for i in range(8):
-            if boxes[i]:
-                # Draw a translucent rectangle over the chunk the finger is in
+            if any(chunks[i] for chunks in boxes.values()):
+                # Draw a translucent rectangle over the chunk a hand is in
                 x_chunk = w // 4 * (i % 4)
                 y_chunk = h // 2 * (i // 4)
                 cv2.rectangle(overlay, (x_chunk, y_chunk),
                               (x_chunk + w // 4, y_chunk + h // 2), (0, 255, 0), -1)
 
-            # Only send MIDI when a chunk's note changes, so notes don't retrigger
-            target = notes[i] if boxes[i] else None
-            if self.held[i] != target:
-                if self.held[i] is not None:
-                    self.synth.noteoff(CHANNEL, self.held[i])
-                if target is not None:
-                    self.synth.noteon(CHANNEL, target, 100)
-                self.held[i] = target
+            # Each channel tracks its own notes. Only send MIDI when a chunk's note
+            # changes, so notes don't retrigger every frame.
+            for ch, chunks in boxes.items():
+                held = self.held[ch]
+                target = notes[i] if chunks[i] else None
+                if held[i] != target:
+                    for note in held[i] or ():
+                        self.synth.noteoff(ch, note)
+                    for note in target or ():
+                        self.synth.noteon(ch, note, 100)
+                    held[i] = target
 
         # Blend overlay and show it in the Tk window (Tk wants RGB, OpenCV gives BGR)
         blended = cv2.addWeighted(overlay, 0.5, frame, 0.5, 0)
+        for text, pos in labels:
+            cv2.putText(blended, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(blended, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
         photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(blended, cv2.COLOR_BGR2RGB)))
         self.video_label.configure(image=photo)
         self.video_label.image = photo  # Keep a reference or Tk shows a blank image
+
+    def set_volume(self, ch: int, vol: int):
+        """Set a channel's volume (0-127) with MIDI CC7, only when it changes."""
+        if vol != self.volume[ch]:
+            self.synth.control_change(ch, VOLUME_CC, vol)
+            self.volume[ch] = vol
 
     def close(self):
         if not self.running:
             return
         self.running = False
-        for note in self.held:
-            if note is not None:
-                self.synth.noteoff(CHANNEL, note)
+        for ch, held in self.held.items():
+            for notes in held:
+                for note in notes or ():
+                    self.synth.noteoff(ch, note)
         self.landmarker.close()
         self.camera.release()
         self.synth.stop()
@@ -186,9 +246,35 @@ def main():
     HandyMIDI(root)
     root.mainloop()
 
-def landmark_dist_3d(landmark1, landmark2):    # Return the Euclidean distance between two MediaPipe landmarks.
-    if landmark1 is None or landmark2 is None: return float('inf')
-    return math.sqrt(((landmark1.x - landmark2.x) ** 2 + (landmark1.y - landmark2.y) ** 2))
+def landmark_dist_3d(a, b):
+    """3D distance between two landmarks.
+
+    Use with hand_world_landmarks (meters). On normalized hand_landmarks, x, y and z
+    use different scales, so the result would be distorted.
+    """
+    return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
+
+
+FINGERTIPS = (8, 12, 16, 20)  # Index, middle, ring, pinky tips (thumb is too noisy)
+
+
+def hand_openness(world) -> float:
+    """How open a hand is: average wrist-to-fingertip distance / palm length.
+
+    Dividing by palm length (wrist to middle knuckle, landmark 9) cancels out hand
+    size. Fist is about 0.8, flat open hand about 1.7.
+    """
+    palm = landmark_dist_3d(world[0], world[9])
+    if palm == 0:
+        return OPEN_MIN
+    reach = sum(landmark_dist_3d(world[0], world[t]) for t in FINGERTIPS) / len(FINGERTIPS)
+    return reach / palm
+
+
+def openness_to_volume(openness: float) -> int:
+    """Map openness linearly from OPEN_MIN..OPEN_MAX to MIDI volume 0..127."""
+    t = (openness - OPEN_MIN) / (OPEN_MAX - OPEN_MIN)
+    return round(max(0.0, min(1.0, t)) * 127)
 
 if __name__ == "__main__":
     main()
