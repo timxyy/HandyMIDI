@@ -21,6 +21,13 @@ VOLUME_CC = 7  # MIDI controller 7 = channel volume (0-127)
 # Fist is about 0.8, flat open hand about 1.7. Tune with the on-screen readout.
 OPEN_MIN = 0.9
 OPEN_MAX = 1.7
+# Perceived loudness follows decibels, not raw level, so the volume curve steps
+# evenly in dB from -VOLUME_DB_RANGE (barely audible) up to 0 dB (full volume).
+VOLUME_DB_RANGE = 40
+# tinysoundfont's own CC7 response, measured: output level in dB is about
+# 60 * log10(cc / 127), so halving CC7 drops the sound by about 18 dB.
+SYNTH_CC_DB_SLOPE = 60
+RAISED_THRESHOLD = 0.5  # finger_raised() above this counts as a raised finger
 SMOOTHING = 0.7  # 0 = no smoothing, closer to 1 = steadier but slower volume changes
 POLL_MS = 5  # How often Tk checks for a new camera frame
 CAPTURE_SIZE = (1280, 720)
@@ -28,6 +35,11 @@ MAX_DISPLAY_WIDTH = 960 # For resizing
 CONTROLS_WIDTH = 360  # Room reserved on screen for the controls panel
 
 HAND_CONNECTIONS = vision.HandLandmarksConnections.HAND_CONNECTIONS
+
+# Which fingers are raised on each hand, keyed by channel. Bit n is 1 when finger n
+# is raised (bit 0 = thumb ... bit 4 = pinky), so each value is 0-31.
+# A hand that isn't in view reads 0.
+raised_fingers: dict[int, int] = {ch: 0 for ch in HAND_CHANNELS.values()}
 
 
 class CameraReader:
@@ -173,6 +185,7 @@ class HandyMIDI:
             smooth = openness if prev is None else SMOOTHING * prev + (1 - SMOOTHING) * openness
             self.smoothed[ch] = smooth
             self.set_volume(ch, openness_to_volume(smooth))
+            raised_fingers[ch] = fingers_bitmask(world_landmarks)
 
             # Chunk coordinates (landmark 9 = middle finger base, which stays put
             # when you close your hand, so changing volume doesn't change the note)
@@ -183,12 +196,14 @@ class HandyMIDI:
 
             wrist = hand_landmarks[0]
             pos = (int(min(max(wrist.x, 0), 1) * w) - 60, min(int(wrist.y * h) + 30, h - 10))
-            labels.append((f"{CHANNEL_NAMES[ch][0]} open {smooth:.2f} vol {self.volume[ch]}", pos))
+            labels.append((f"{CHANNEL_NAMES[ch][0]} open {smooth:.2f} vol {self.volume[ch]} "
+                           f"fingers {raised_fingers[ch]:05b}", pos))
 
         # A hand that left the frame starts fresh next time instead of from a stale value
         for ch in HAND_CHANNELS.values():
             if ch not in seen:
                 self.smoothed[ch] = None
+                raised_fingers[ch] = 0
 
         notes = self.picker.notes()  # Read live from the GUI every frame
         overlay = frame.copy()
@@ -271,10 +286,73 @@ def hand_openness(world) -> float:
     return reach / palm
 
 
+# Landmark chain for each finger, from its base to its tip
+FINGER_CHAINS = (
+    (1, 2, 3, 4),         # 0 thumb (CMC, MCP, IP, tip)
+    (0, 5, 6, 7, 8),      # 1 index (wrist, MCP, PIP, DIP, tip)
+    (0, 9, 10, 11, 12),   # 2 middle
+    (0, 13, 14, 15, 16),  # 3 ring
+    (0, 17, 18, 19, 20),  # 4 pinky
+)
+# Total joint bend (degrees) that counts as fully curled, i.e. raised = 0.
+# The thumb has fewer joints and bends less. Tune if a fist doesn't reach 0.
+FULL_CURL_DEG = (90, 220, 220, 220, 220)
+
+
+def bend_angle(a, b, c) -> float:
+    """How far the path a -> b -> c turns at b, in degrees (0 = straight line)."""
+    u = (b.x - a.x, b.y - a.y, b.z - a.z)
+    v = (c.x - b.x, c.y - b.y, c.z - b.z)
+    nu = math.sqrt(sum(k * k for k in u))
+    nv = math.sqrt(sum(k * k for k in v))
+    if nu == 0 or nv == 0:
+        return 0.0
+    cos = sum(p * q for p, q in zip(u, v)) / (nu * nv)
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+
+
+def finger_raised(world, finger: int) -> float:
+    """How raised a finger is: 1.0 = straight, 0.0 = fully curled.
+
+    finger: 0 thumb, 1 index, 2 middle, 3 ring, 4 pinky.
+    Adds up the bend at each of the finger's joints, so it measures the finger's
+    shape and doesn't change when you rotate your hand. Pass hand_world_landmarks.
+    """
+    if not 0 <= finger < len(FINGER_CHAINS):
+        raise ValueError(f"finger must be 0-4, got {finger}")
+    chain = [world[i] for i in FINGER_CHAINS[finger]]
+    bend = sum(bend_angle(a, b, c) for a, b, c in zip(chain, chain[1:], chain[2:]))
+    return max(0.0, min(1.0, 1 - bend / FULL_CURL_DEG[finger]))
+
+
+def fingers_bitmask(world) -> int:
+    """Bitmask of raised fingers: bit n is 1 if finger n is raised (0 thumb ... 4 pinky)."""
+    mask = 0
+    for finger in range(len(FINGER_CHAINS)):
+        if finger_raised(world, finger) > RAISED_THRESHOLD:
+            mask |= 1 << finger
+    return mask
+
+
+def volume_curve(t: float) -> int:
+    """Map a 0-1 control value to MIDI volume 0-127 so loudness changes evenly.
+
+    Ears hear loudness on a log (dB) scale, and tinysoundfont turns CC7 into dB
+    steeply: CC 64 is already 18 dB quieter than 127, CC 32 is 35 dB quieter.
+    A straight 0-127 mapping therefore spends most of its travel near silence and
+    jumps to loud over a small range. Here t moves evenly in dB from
+    -VOLUME_DB_RANGE up to full volume, and t = 0 is silent.
+    """
+    t = max(0.0, min(1.0, t))
+    if t == 0:
+        return 0
+    db = (t - 1) * VOLUME_DB_RANGE  # target level below full volume
+    return max(1, round(127 * 10 ** (db / SYNTH_CC_DB_SLOPE)))
+
+
 def openness_to_volume(openness: float) -> int:
-    """Map openness linearly from OPEN_MIN..OPEN_MAX to MIDI volume 0..127."""
-    t = (openness - OPEN_MIN) / (OPEN_MAX - OPEN_MIN)
-    return round(max(0.0, min(1.0, t)) * 127)
+    """Map openness from OPEN_MIN..OPEN_MAX to MIDI volume 0..127 on a dB curve."""
+    return volume_curve((openness - OPEN_MIN) / (OPEN_MAX - OPEN_MIN))
 
 if __name__ == "__main__":
     main()
